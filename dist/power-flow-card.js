@@ -10,7 +10,7 @@
  * License: MIT
  */
 
-const CARD_VERSION = "0.3.0";
+const CARD_VERSION = "0.3.1";
 const CARD_TAG = "power-flow-card";
 const EDITOR_TAG = "power-flow-card-editor";
 
@@ -126,38 +126,79 @@ const getStateRaw = (hass, eid) => {
   return hass.states?.[eid]?.state;
 };
 
-const getStateFloat = (hass, eid, def = 0) => {
+const isUnknownState = (s) =>
+  s === undefined || s === null || s === "" || s === "unknown" || s === "unavailable";
+
+/**
+ * Read a numeric sensor. `known` is false when the entity is missing,
+ * unknown, or unavailable — callers must not treat that as a real zero.
+ * `value` falls back to `def` so existing arithmetic stays finite.
+ */
+const readNumber = (hass, eid, def = 0) => {
+  if (!eid) return { known: false, value: def };
   const s = getStateRaw(hass, eid);
-  if (s === undefined || s === "unknown" || s === "unavailable") return def;
-  return safeFloat(s, def);
+  if (isUnknownState(s)) return { known: false, value: def };
+  const f = parseFloat(s);
+  if (!Number.isFinite(f)) return { known: false, value: def };
+  return { known: true, value: f };
 };
+
+const getStateFloat = (hass, eid, def = 0) => readNumber(hass, eid, def).value;
 
 const getStateString = (hass, eid, def = "") => {
   const s = getStateRaw(hass, eid);
-  if (s === undefined || s === "unknown" || s === "unavailable") return def;
+  if (isUnknownState(s)) return def;
   return String(s);
 };
 
 const isAvailable = (hass, eid) => {
   if (!eid) return false;
   const s = getStateRaw(hass, eid);
-  return s !== undefined && s !== "unknown" && s !== "unavailable";
+  return !isUnknownState(s);
 };
 
 const fmtPower = (w) => {
+  if (w === null || w === undefined || !Number.isFinite(Number(w))) return "—";
   const a = Math.abs(safeFloat(w, 0));
   if (a >= 1000) return `${(a / 1000).toFixed(2)} kW`;
   return `${a.toFixed(0)} W`;
 };
 
 const fmtEnergy = (kwh) => {
+  if (kwh === null || kwh === undefined || !Number.isFinite(Number(kwh))) return "—";
   const v = safeFloat(kwh, 0);
   return `${v.toFixed(1)} kWh`;
 };
 
-const fmtVoltage = (v) => `${safeFloat(v, 0).toFixed(0)} V`;
+const fmtVoltage = (v) => {
+  if (v === null || v === undefined || !Number.isFinite(Number(v))) return "—";
+  return `${safeFloat(v, 0).toFixed(0)} V`;
+};
 
-const fmtCurrent = (a) => `${safeFloat(a, 0).toFixed(1)} A`;
+const fmtCurrent = (a) => {
+  if (a === null || a === undefined || !Number.isFinite(Number(a))) return "—";
+  return `${safeFloat(a, 0).toFixed(1)} A`;
+};
+
+/** Strip a leading `mdi:` so icon-picker values and bare names both work. */
+const normalizeIconName = (name) => {
+  if (!name || typeof name !== "string") return "";
+  return name.trim().replace(/^mdi:/i, "");
+};
+
+/** HA icon picker stores `mdi:name`; animated keys stay unprefixed. */
+const iconForPicker = (name) => {
+  const bare = normalizeIconName(name);
+  if (!bare) return "";
+  if (resolveAnimatedIcon(bare)) return "";
+  return `mdi:${bare}`;
+};
+
+const isOnState = (raw) => {
+  if (isUnknownState(raw)) return false;
+  const v = String(raw).trim().toLowerCase();
+  return v === "on" || v === "true" || v === "home" || v === "open" || v === "running";
+};
 
 const fmtHoursMinutes = (h) => {
   if (!Number.isFinite(h) || h < 0) return "—";
@@ -321,7 +362,8 @@ function normalizeSeparators(raw) {
     name: s?.name || `Load ${i + 1}`,
     power_entity: s?.power_entity,
     energy_today_entity: s?.energy_today_entity,
-    icon: s?.icon || SEPARATOR_DEFAULT_ICONS[i] || "flash",
+    status_entity: s?.status_entity, // optional switch / binary_sensor
+    icon: normalizeIconName(s?.icon) || SEPARATOR_DEFAULT_ICONS[i] || "flash",
     color: s?.color || SEPARATOR_DEFAULT_COLORS[i] || "#06b6d4",
     threshold_w: safeFloat(s?.threshold_w, DEFAULTS.separator_threshold_w),
   })).filter((s) => s.power_entity); // drop entries without a power entity
@@ -376,6 +418,7 @@ function collectWatchedEntities(cfg) {
   cfg.load_separators.forEach((s) => {
     add(s.power_entity);
     add(s.energy_today_entity);
+    add(s.status_entity);
   });
 
   return ids;
@@ -394,53 +437,82 @@ function deriveState(hass, cfg) {
   // When solar is disabled, force its values to 0 regardless of whatever
   // entity is configured. This means downstream flow detection (solarOn,
   // contribution mix) treats it as not present.
-  const pv = cfg.solar.enabled
-    ? getStateFloat(hass, cfg.solar.power_entity)
-    : 0;
-  const pvToday = cfg.solar.enabled
-    ? getStateFloat(hass, cfg.solar.energy_today_entity)
-    : 0;
+  const pvR = cfg.solar.enabled
+    ? readNumber(hass, cfg.solar.power_entity)
+    : { known: true, value: 0 };
+  const pv = pvR.value;
+  const pvTodayR = cfg.solar.enabled
+    ? readNumber(hass, cfg.solar.energy_today_entity)
+    : { known: true, value: 0 };
+  const pvToday = pvTodayR.known ? pvTodayR.value : null;
 
-  const batt = getStateFloat(hass, cfg.battery.power_entity);
-  const soc = getStateFloat(hass, cfg.battery.soc_entity);
-  const battInToday = getStateFloat(hass, cfg.battery.energy_in_today_entity);
-  const battOutToday = getStateFloat(hass, cfg.battery.energy_out_today_entity);
+  const battR = readNumber(hass, cfg.battery.power_entity);
+  const socR = readNumber(hass, cfg.battery.soc_entity);
+  const batt = battR.value;
+  const soc = socR.known ? socR.value : null;
+  const battInTodayR = readNumber(hass, cfg.battery.energy_in_today_entity);
+  const battOutTodayR = readNumber(hass, cfg.battery.energy_out_today_entity);
+  const battInToday = battInTodayR.known ? battInTodayR.value : null;
+  const battOutToday = battOutTodayR.known ? battOutTodayR.value : null;
 
-  const grid = getStateFloat(hass, cfg.grid.power_entity);
-  // Voltage: if 3-phase, take the max of the available phases for the
-  // grid-on/off detection. Single-phase uses the configured voltage entity.
-  let gridV = 0;
+  const gridR = readNumber(hass, cfg.grid.power_entity);
+  const grid = gridR.value;
+  // Voltage: if 3-phase, take the max of the *known* phases for grid-on/off
+  // detection. Unknown/unavailable readings are ignored — they are not 0 V
+  // and must not be treated as an outage. Single-phase uses the configured
+  // voltage entity the same way.
+  let gridV = null;
+  let gridVKnown = false;
   if (cfg.grid.three_phase.enabled) {
     const vs = cfg.grid.three_phase.phases
-      .map((p) => getStateFloat(hass, p.voltage_entity))
-      .filter((v) => v > 0);
-    gridV = vs.length ? Math.max(...vs) : 0;
+      .map((p) => readNumber(hass, p.voltage_entity))
+      .filter((r) => r.known)
+      .map((r) => r.value);
+    if (vs.length) {
+      gridV = Math.max(...vs);
+      gridVKnown = true;
+    }
   } else if (cfg.grid.voltage_entity) {
-    gridV = getStateFloat(hass, cfg.grid.voltage_entity);
+    const vr = readNumber(hass, cfg.grid.voltage_entity);
+    if (vr.known) {
+      gridV = vr.value;
+      gridVKnown = true;
+    }
   } else {
     // No voltage entity configured — assume grid is "on" so we don't show
     // false grid-off alerts. Users without voltage monitoring just don't get
     // the grid-off detection feature.
     gridV = 230;
+    gridVKnown = true;
   }
-  const gridInToday = getStateFloat(hass, cfg.grid.energy_in_today_entity);
-  const gridOutToday = getStateFloat(hass, cfg.grid.energy_out_today_entity);
+  const gridInTodayR = readNumber(hass, cfg.grid.energy_in_today_entity);
+  const gridOutTodayR = readNumber(hass, cfg.grid.energy_out_today_entity);
+  const gridInToday = gridInTodayR.known ? gridInTodayR.value : null;
+  const gridOutToday = gridOutTodayR.known ? gridOutTodayR.value : null;
 
   // Three-phase per-phase detail
   const phases = cfg.grid.three_phase.enabled
-    ? cfg.grid.three_phase.phases.map((p) => ({
-        label: p.label,
-        voltage: p.voltage_entity ? getStateFloat(hass, p.voltage_entity) : null,
-        current: p.current_entity ? getStateFloat(hass, p.current_entity) : null,
-        power: p.power_entity ? getStateFloat(hass, p.power_entity) : null,
-      }))
+    ? cfg.grid.three_phase.phases.map((p) => {
+        const vr = p.voltage_entity ? readNumber(hass, p.voltage_entity) : null;
+        const cr = p.current_entity ? readNumber(hass, p.current_entity) : null;
+        const pr = p.power_entity ? readNumber(hass, p.power_entity) : null;
+        return {
+          label: p.label,
+          voltage: vr ? (vr.known ? vr.value : null) : null,
+          current: cr ? (cr.known ? cr.value : null) : null,
+          power: pr ? (pr.known ? pr.value : null) : null,
+        };
+      })
     : [];
 
-  const load = getStateFloat(hass, cfg.load.power_entity);
-  const loadPct = cfg.load.percentage_entity
-    ? getStateFloat(hass, cfg.load.percentage_entity)
+  const loadR = readNumber(hass, cfg.load.power_entity);
+  const load = loadR.value;
+  const loadPctR = cfg.load.percentage_entity
+    ? readNumber(hass, cfg.load.percentage_entity)
     : null;
-  const loadToday = getStateFloat(hass, cfg.load.energy_today_entity);
+  const loadPct = loadPctR && loadPctR.known ? loadPctR.value : null;
+  const loadTodayR = readNumber(hass, cfg.load.energy_today_entity);
+  const loadToday = loadTodayR.known ? loadTodayR.value : null;
 
   const outSrcRaw = getStateString(
     hass,
@@ -451,52 +523,81 @@ function deriveState(hass, cfg) {
     cfg.inverter.charger_source_priority_entity
   );
 
+  const genPowerR = cfg.generator.enabled
+    ? readNumber(hass, cfg.generator.power_entity)
+    : null;
   const gen = cfg.generator.enabled
     ? {
-        power: getStateFloat(hass, cfg.generator.power_entity),
+        power: genPowerR.known ? genPowerR.value : null,
+        powerKnown: genPowerR.known,
         statusRaw: cfg.generator.status_entity
-          ? getStateString(hass, cfg.generator.status_entity)
+          ? getStateRaw(hass, cfg.generator.status_entity)
           : null,
         fuel: cfg.generator.fuel_level_entity
-          ? getStateFloat(hass, cfg.generator.fuel_level_entity, -1)
+          ? (readNumber(hass, cfg.generator.fuel_level_entity, -1).known
+              ? readNumber(hass, cfg.generator.fuel_level_entity).value
+              : -1)
           : -1,
-        today: getStateFloat(hass, cfg.generator.energy_today_entity),
+        today: (() => {
+          const r = readNumber(hass, cfg.generator.energy_today_entity);
+          return r.known ? r.value : null;
+        })(),
       }
     : null;
 
-  const separators = cfg.load_separators.map((s) => ({
-    name: s.name,
-    icon: s.icon,
-    color: s.color,
-    power: getStateFloat(hass, s.power_entity),
-    today: getStateFloat(hass, s.energy_today_entity),
-    on: getStateFloat(hass, s.power_entity) > s.threshold_w,
-  }));
+  const separators = cfg.load_separators.map((s) => {
+    const pr = readNumber(hass, s.power_entity);
+    const todayR = readNumber(hass, s.energy_today_entity);
+    const statusRaw = s.status_entity ? getStateRaw(hass, s.status_entity) : null;
+    // Deadband: |power| must exceed threshold_w. Unknown/unavailable power is
+    // never treated as consumption. An optional status/switch entity that is
+    // off (or unknown) forces the separator off even if the power sensor
+    // still reports standby noise.
+    const powerOn = pr.known && Math.abs(pr.value) > s.threshold_w;
+    let on = powerOn;
+    if (s.status_entity) {
+      on = powerOn && isOnState(statusRaw);
+    }
+    return {
+      name: s.name,
+      icon: s.icon,
+      color: s.color,
+      power: pr.known ? pr.value : null,
+      powerKnown: pr.known,
+      today: todayR.known ? todayR.value : null,
+      statusRaw,
+      on,
+    };
+  });
 
   // Derived flow flags
   const T = DEFAULTS.flow_threshold_w;
   const Tb = DEFAULTS.battery_flow_threshold_w;
   const Tl = DEFAULTS.load_threshold_w;
 
-  const solarOn = cfg.solar.enabled && pv > cfg.solar.production_threshold_w;
-  const battCharging = batt > Tb;
-  const battDischarging = batt < -Tb;
-  const gridOff = gridV < cfg.grid.voltage_threshold;
-  const gridImporting = !gridOff && grid > T;
-  const gridExporting = !gridOff && grid < -T;
-  const loadOn = load > Tl;
+  const solarOn = cfg.solar.enabled && pvR.known && pv > cfg.solar.production_threshold_w;
+  const battCharging = battR.known && batt > Tb;
+  const battDischarging = battR.known && batt < -Tb;
+  // Outage only when we have a real voltage reading below the threshold.
+  // Unknown / unavailable voltage is not an outage.
+  const gridOff = gridVKnown && gridV < cfg.grid.voltage_threshold;
+  const gridImporting = !gridOff && gridR.known && grid > T;
+  const gridExporting = !gridOff && gridR.known && grid < -T;
+  const loadOn = loadR.known && load > Tl;
   const genOn = gen
-    ? (gen.statusRaw
-        ? gen.statusRaw === "on"
-        : gen.power > cfg.generator.threshold_w)
+    ? (cfg.generator.status_entity
+        ? isOnState(gen.statusRaw)
+        : gen.powerKnown && gen.power > cfg.generator.threshold_w)
     : false;
 
   return {
-    pv, pvToday,
+    pv, pvToday, pvKnown: pvR.known,
     batt, soc, battInToday, battOutToday,
-    grid, gridV, gridInToday, gridOutToday,
+    battKnown: battR.known, socKnown: socR.known,
+    grid, gridV, gridVKnown, gridInToday, gridOutToday,
+    gridKnown: gridR.known,
     phases,
-    load, loadPct, loadToday,
+    load, loadPct, loadToday, loadKnown: loadR.known,
     outSrc: shortenSelectValue(outSrcRaw),
     chgSrc: shortenSelectValue(chgSrcRaw),
     gen, genOn,
@@ -583,6 +684,7 @@ function computeColors(s, cfg) {
 // ============================================================================
 
 function computeBatteryEta(s, cfg) {
+  if (!s.socKnown || s.soc === null) return null;
   if (s.battCharging && s.batt > 50 && s.soc < 100) {
     const h = ((100 - s.soc) / 100) * cfg.battery.capacity_kwh / (s.batt / 1000);
     return { label: "FULL IN", value: fmtHoursMinutes(h) };
@@ -641,8 +743,7 @@ function computeLayout(cfg) {
     const loadX = 420, loadBottomY = 250;
     const stemEndY = 305;              // vertical stem from load bottom
     const branchY = 305;               // horizontal crossbar Y
-    const sep2X = 370, sep3X = 470;    // L/R positions of below-load nodes (aligns to 74%/94% in viewBox 500)
-                                       //   (match sep2/sep3 left% at 72%/92% of 500px)
+    const sep2X = 360, sep3X = 460;    // 72% / 92% of viewBox width 500 — node centers
     const sepTopY = 339;               // where the down-branch meets sep node
 
     const sepFlows = {};
@@ -724,7 +825,7 @@ function computeLayout(cfg) {
   const loadX = 420, loadBottomY = hasAnySep ? 92 : 100;
   const stemEndY = hasAnySep ? 165 : 200;
   const branchY = stemEndY;
-  const sep2X = 370, sep3X = 470;
+  const sep2X = 360, sep3X = 460;    // 72% / 92% of viewBox width 500 — node centers
   const sepTopY = hasAnySep ? 200 : 235;
 
   const sepFlows = {};
@@ -1089,8 +1190,8 @@ const ANIMATED_SEP_ICONS = {
  */
 function resolveAnimatedIcon(name) {
   if (!name || typeof name !== "string") return null;
-  // Normalise: lowercase, swap hyphens for underscores to match keys
-  const key = name.toLowerCase().replace(/-/g, "_");
+  // Normalise: strip mdi: prefix, lowercase, swap hyphens for underscores
+  const key = normalizeIconName(name).toLowerCase().replace(/-/g, "_");
   // Common aliases that map to our animated set
   const aliases = {
     "water_boiler":      "geyser",
@@ -1110,11 +1211,20 @@ function resolveAnimatedIcon(name) {
   return resolved ? ANIMATED_SEP_ICONS[resolved] : null;
 }
 
+function canonicalAnimatedIconKey(name) {
+  const fn = resolveAnimatedIcon(name);
+  if (!fn) return null;
+  for (const [k, candidate] of Object.entries(ANIMATED_SEP_ICONS)) {
+    if (candidate === fn) return k;
+  }
+  return null;
+}
+
 // ============================================================================
 // CSS — packaged as a single block injected at render time
 // ============================================================================
 
-function renderCss(cInv, layout) {
+function renderCss(layout) {
   return `
     .pfc{font-family:var(--primary-font-family,system-ui);color:${COLORS.text};
          font-variant-numeric:tabular-nums;display:flex;flex-direction:column;
@@ -1146,15 +1256,15 @@ function renderCss(cInv, layout) {
 
     .pfc-inv{position:absolute;left:50%;top:${layout.inverter.topPercent}%;transform:translate(-50%,-50%);
              width:18%;aspect-ratio:1;min-width:78px;max-width:100px;
-             border-radius:12px;background:${COLORS.bg_darker};border:2px solid ${cInv};
-             box-shadow:0 0 14px ${cInv}99,inset 0 0 10px ${cInv}33;
+             border-radius:12px;background:${COLORS.bg_darker};border:2px solid var(--pfc-inv, ${COLORS.idle});
+             box-shadow:0 0 14px var(--pfc-inv-glow, ${COLORS.idle}99),inset 0 0 10px var(--pfc-inv-inset, ${COLORS.idle}33);
              display:flex;flex-direction:column;justify-content:center;
              padding:5px 6px;gap:2px;box-sizing:border-box;
              transition:border-color .4s, box-shadow .4s;}
     .pfc-inv::before{content:'';position:absolute;inset:-4px;border-radius:15px;
-                     border:1px solid ${cInv}44;pointer-events:none;}
-    .pfc-inv .lbl{font-size:8.5px;letter-spacing:.14em;color:${cInv};font-weight:800;
-                  text-align:center;margin-bottom:2px;border-bottom:1px solid ${cInv}33;
+                     border:1px solid var(--pfc-inv-ring, ${COLORS.idle}44);pointer-events:none;}
+    .pfc-inv .lbl{font-size:8.5px;letter-spacing:.14em;color:var(--pfc-inv, ${COLORS.idle});font-weight:800;
+                  text-align:center;margin-bottom:2px;border-bottom:1px solid var(--pfc-inv-line, ${COLORS.idle}33);
                   padding-bottom:2px;}
     .pfc-inv .iv-row{display:flex;justify-content:space-between;align-items:baseline;gap:3px;}
     .pfc-inv .iv-l{font-size:7.5px;letter-spacing:.08em;color:${COLORS.text_muted};font-weight:700;}
@@ -1219,17 +1329,19 @@ function renderCss(cInv, layout) {
  * Single flow line between two points. Animated when `active`. `rev` reverses
  * the animation direction (so flow can visually go either way).
  */
-function flowLine(x1, y1, x2, y2, active, rev, color) {
+function flowLine(x1, y1, x2, y2, active, rev, color, key) {
   return `
+    <g class="pfc-flow"${key ? ` data-flow="${esc(key)}"` : ""}>
     <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"
           stroke="${COLORS.panel_dim}" stroke-width="3" stroke-linecap="round"/>
     ${active ? `
-      <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"
+      <line class="pfc-flow-anim" x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"
             stroke="${color}" stroke-width="2.5"
             stroke-dasharray="6 10" stroke-linecap="round"
             style="animation:pfc-flow 1s linear infinite;
                    animation-direction:${rev ? "reverse" : "normal"};"/>
     ` : ""}
+    </g>
   `;
 }
 
@@ -1238,13 +1350,18 @@ function flowLine(x1, y1, x2, y2, active, rev, color) {
  * battery line when both PV and grid are charging it simultaneously — the
  * segments visually show the contribution of each source.
  */
-function flowLineSegmented(x1, y1, x2, y2, segments, rev) {
+function flowLineSegmented(x1, y1, x2, y2, segments, rev, key) {
   const base = `
     <line x1="${x1}" y1="${y1}" x2="${x2}" y2="${y2}"
           stroke="${COLORS.panel_dim}" stroke-width="3" stroke-linecap="round"/>
   `;
   const total = segments.reduce((a, b) => a + b.frac, 0);
-  if (total <= 0) return base;
+  const wrap = (inner) => `
+    <g class="pfc-flow"${key ? ` data-flow="${esc(key)}"` : ""}>
+    ${inner}
+    </g>
+  `;
+  if (total <= 0) return wrap(base);
 
   const dy = y2 - y1;
   let cur = 0;
@@ -1253,14 +1370,14 @@ function flowLineSegmented(x1, y1, x2, y2, segments, rev) {
     cur += s.frac;
     const yb = y1 + dy * (cur / total);
     return `
-      <line x1="${x1}" y1="${ya}" x2="${x2}" y2="${yb}"
+      <line class="pfc-flow-anim" x1="${x1}" y1="${ya}" x2="${x2}" y2="${yb}"
             stroke="${s.color}" stroke-width="2.5"
             stroke-dasharray="6 10" stroke-linecap="round"
             style="animation:pfc-flow 1s linear infinite;
                    animation-direction:${rev ? "reverse" : "normal"};"/>
     `;
   }).join("");
-  return base + parts;
+  return wrap(base + parts);
 }
 
 function renderSolarArc(solarOn) {
@@ -1291,7 +1408,7 @@ function renderSolarNode(s, c, layout) {
     <div class="pfc-node" style="left:${pos.left};top:${pos.top};">
       ${SVG_ICONS.solarPanel(c.cSol, s.solarOn)}
       <span class="pfc-label">SOLAR</span>
-      <span class="pfc-val" style="color:${c.cSol};">${fmtPower(s.pv)}</span>
+      <span class="pfc-val" style="color:${c.cSol};">${s.pvKnown ? fmtPower(s.pv) : "—"}</span>
       ${s.pvToday ? `<span class="pfc-sub">TODAY ${fmtEnergy(s.pvToday)}</span>` : ""}
     </div>
   `;
@@ -1299,16 +1416,17 @@ function renderSolarNode(s, c, layout) {
 
 function renderGridNode(s, c, cfg, layout) {
   const pos = layout.nodes.grid;
+  const voltLabel = s.gridVKnown ? fmtVoltage(s.gridV) : "—";
   const stateLine = s.gridOff
     ? "NO POWER"
-    : `${fmtVoltage(s.gridV)} · ${s.gridImporting ? "IMPORT" : s.gridExporting ? "EXPORT" : "IDLE"}`;
+    : `${voltLabel} · ${s.gridImporting ? "IMPORT" : s.gridExporting ? "EXPORT" : "IDLE"}`;
   return `
     <div class="pfc-node ${s.gridOff ? "grid-alert" : ""}" style="left:${pos.left};top:${pos.top};">
       ${SVG_ICONS.gridPylon(c.cGrd, s.gridOff)}
       <span class="pfc-label" style="color:${s.gridOff ? COLORS.text_alert : COLORS.text_muted};">
         ${s.gridOff ? "GRID OFF" : "GRID"}
       </span>
-      <span class="pfc-val" style="color:${c.cGrd};">${s.gridOff ? "—" : fmtPower(s.grid)}</span>
+      <span class="pfc-val" style="color:${c.cGrd};">${s.gridOff || !s.gridKnown ? "—" : fmtPower(s.grid)}</span>
       <span class="pfc-sub">${stateLine}</span>
     </div>
   `;
@@ -1331,9 +1449,9 @@ function renderLoadNode(s, c, layout) {
   const pos = layout.nodes.load;
   const pctOrPower = s.loadPct !== null
     ? `${s.loadPct.toFixed(0)}%`
-    : fmtPower(s.load);
+    : (s.loadKnown ? fmtPower(s.load) : "—");
   const sub = s.loadPct !== null
-    ? `${fmtPower(s.load)}${s.loadToday ? ` · today ${fmtEnergy(s.loadToday)}` : ""}`
+    ? `${s.loadKnown ? fmtPower(s.load) : "—"}${s.loadToday ? ` · today ${fmtEnergy(s.loadToday)}` : ""}`
     : `${s.loadToday ? `today ${fmtEnergy(s.loadToday)}` : ""}`;
 
   // Conic-gradient ring showing source contribution mix
@@ -1375,18 +1493,19 @@ function renderBatteryNode(s, c, cfg, layout) {
   const arrow = s.battCharging ? "↓ IN" : s.battDischarging ? "↑ OUT" : "";
   return `
     <div class="pfc-node" style="left:${pos.left};top:${pos.top};">
-      ${SVG_ICONS.battery(c.cBat, s.soc, cfg.battery.min_soc_percent, s.battCharging)}
+      ${SVG_ICONS.battery(c.cBat, s.socKnown ? s.soc : 0, cfg.battery.min_soc_percent, s.battCharging)}
       <span class="pfc-label">BATTERY</span>
-      <span class="pfc-val" style="color:${c.cBat};">${s.soc.toFixed(0)}%</span>
-      <span class="pfc-sub">${arrow} ${fmtPower(s.batt)}</span>
+      <span class="pfc-val" style="color:${c.cBat};">${s.socKnown ? `${s.soc.toFixed(0)}%` : "—"}</span>
+      <span class="pfc-sub">${arrow} ${s.battKnown ? fmtPower(s.batt) : "—"}</span>
       ${eta ? `<span class="pfc-eta" style="color:${c.cBat};">${eta.label} <span style="color:#fff;">${eta.value}</span></span>` : ""}
     </div>
   `;
 }
 
-function renderInverterCenter(s) {
+function renderInverterCenter(s, c) {
+  const cInv = (c && c.cInv) || COLORS.idle;
   return `
-    <div class="pfc-inv">
+    <div class="pfc-inv" style="--pfc-inv:${cInv};--pfc-inv-glow:${cInv}99;--pfc-inv-inset:${cInv}33;--pfc-inv-ring:${cInv}44;--pfc-inv-line:${cInv}33;">
       <span class="lbl">INVERTER</span>
       <div class="iv-row"><span class="iv-l">OUT</span><span class="iv-v">${esc(s.outSrc)}</span></div>
       <div class="iv-row"><span class="iv-l">CHG</span><span class="iv-v">${esc(s.chgSrc)}</span></div>
@@ -1413,9 +1532,9 @@ function renderFlowLines(s, c, cfg, layout) {
   const solarSection = (cfg.solar.enabled && f.solarToInverter && f.boltsTransform)
     ? `${flowLine(f.solarToInverter.x1, f.solarToInverter.y1,
                   f.solarToInverter.x2, f.solarToInverter.y2,
-                  s.solarOn, false, c.cSol)}
+                  s.solarOn, false, c.cSol, "solar")}
        ${s.solarOn ? `
-         <g transform="${f.boltsTransform}">
+         <g class="pfc-bolts" transform="${f.boltsTransform}">
            ${[0, 1, 2, 3, 4].map(() => `
              <g class="pour-b">
                <path d="M0 0 L-3 9 L1 9 L-2 20 L4 7 L0 7 L3 0 Z" fill="${c.cSol}"/>
@@ -1427,30 +1546,30 @@ function renderFlowLines(s, c, cfg, layout) {
   const genLine = (cfg.generator.enabled && f.generatorToInverter)
     ? flowLine(f.generatorToInverter.x1, f.generatorToInverter.y1,
                f.generatorToInverter.x2, f.generatorToInverter.y2,
-               s.genOn, false, c.cGen)
+               s.genOn, false, c.cGen, "generator")
     : "";
 
   const battLine = s.battCharging
     ? flowLineSegmented(f.inverterToBatt.x1, f.inverterToBatt.y1,
                         f.inverterToBatt.x2, f.inverterToBatt.y2,
-                        battSegments, false)
+                        battSegments, false, "battery")
     : flowLine(f.inverterToBatt.x1, f.inverterToBatt.y1,
                f.inverterToBatt.x2, f.inverterToBatt.y2,
-               s.battDischarging, s.battDischarging, c.cBat);
+               s.battDischarging, s.battDischarging, c.cBat, "battery");
 
   // ─── Separator flow lines ──────────────────────────────────────────────
-  // Each separator's "on" state is in s.separators[i].on. The order matches
-  // the slot allocation in renderSeparatorNodes: index 0 → sep1, etc.
-  // Animation direction is reversed because power flows FROM the load TO the
-  // sub-loads (visually upward to sep1, downward to sep2/sep3).
+  // Paths are drawn FROM the house/load TOWARD the separator, and the dash
+  // animation runs start→end (rev=false) so consumption flows house → load.
+  // Slot mapping matches renderSeparatorNodes.
   const seps = s.separators || [];
   const tall = layout.mode === "tall";
 
-  // sep1: top-right vertical line (tall mode only)
+  // sep1: top-right vertical line (tall mode only). Path goes load → sep1
+  // (upward), so normal animation direction is house → pool.
   const sep1Line = (tall && f.loadToSep1 && seps[0])
     ? flowLine(f.loadToSep1.x1, f.loadToSep1.y1,
                f.loadToSep1.x2, f.loadToSep1.y2,
-               seps[0].on, true, seps[0].color)
+               seps[0].on, false, seps[0].color, "sep1")
     : "";
 
   // sep2/sep3 flow lines depend on count
@@ -1463,47 +1582,59 @@ function renderFlowLines(s, c, cfg, layout) {
       sepBelowLines = flowLine(
         f.loadToSep2Straight.x1, f.loadToSep2Straight.y1,
         f.loadToSep2Straight.x2, f.loadToSep2Straight.y2,
-        targetSep.on, false, targetSep.color
+        targetSep.on, false, targetSep.color, "sep-below"
       );
     }
   } else if (f.loadStem && f.branchBar) {
-    // Tee/branch: stem + crossbar + per-branch down lines
-    // Stem is active if ANY of the below-load separators are on
-    // For tall mode: stem connects to sep2 (index 1) and sep3 (index 2)
-    // For short mode: stem connects to sep2 (index 0) and sep3 (index 1)
-    // [and optionally sep1 center down for 3-in-short]
-    const branchSeps = tall ? [seps[1], seps[2]] : [seps[0], seps[1]];
-    const stemActive = branchSeps.some((b) => b && b.on);
-    // Stem color: average / dominant — pick the first active sep's color, or grey
-    const activeSep = branchSeps.find((b) => b && b.on);
+    // Tee/branch: stem + crossbar halves + per-branch down lines.
+    // Tall: below-load seps are indices 1 (left) and 2 (right).
+    // Short with 2 seps: indices 0 (left) and 1 (right).
+    // Short with 3 seps: 0 left, 1 center, 2 right — matching node slots.
+    const shortThree = !tall && seps.length === 3;
+    const leftSep = tall ? seps[1] : seps[0];
+    const rightSep = shortThree ? seps[2] : (tall ? seps[2] : seps[1]);
+    const centerSep = shortThree ? seps[1] : null;
+    const below = [leftSep, rightSep, centerSep].filter(Boolean);
+    const stemActive = below.some((b) => b.on);
+    const activeSep = below.find((b) => b.on);
     const stemColor = activeSep ? activeSep.color : COLORS.idle;
 
     const stem = flowLine(f.loadStem.x1, f.loadStem.y1,
                           f.loadStem.x2, f.loadStem.y2,
-                          stemActive, false, stemColor);
-    const bar = flowLine(f.branchBar.x1, f.branchBar.y1,
-                         f.branchBar.x2, f.branchBar.y2,
-                         stemActive, false, stemColor);
-    const sep2Branch = (f.sep2Down && branchSeps[0])
+                          stemActive, false, stemColor, "sep-stem");
+
+    // Split the crossbar so an off separator does not inherit flow from a
+    // neighbour. Path direction is stem → drop so dashes travel house → load.
+    const barY = f.branchBar.y1;
+    const leftX = f.branchBar.x1;
+    const rightX = f.branchBar.x2;
+    const midX = f.loadStem.x1;
+    const barLeft = flowLine(midX, barY, leftX, barY,
+                             !!(leftSep && leftSep.on), false,
+                             leftSep ? leftSep.color : COLORS.idle, "sep-bar-left");
+    const barRight = flowLine(midX, barY, rightX, barY,
+                              !!(rightSep && rightSep.on), false,
+                              rightSep ? rightSep.color : COLORS.idle, "sep-bar-right");
+
+    const sep2Branch = (f.sep2Down && leftSep)
       ? flowLine(f.sep2Down.x1, f.sep2Down.y1,
                  f.sep2Down.x2, f.sep2Down.y2,
-                 branchSeps[0].on, false, branchSeps[0].color)
+                 leftSep.on, false, leftSep.color, "sep-left")
       : "";
-    const sep3Branch = (f.sep3Down && branchSeps[1])
+    const sep3Branch = (f.sep3Down && rightSep)
       ? flowLine(f.sep3Down.x1, f.sep3Down.y1,
                  f.sep3Down.x2, f.sep3Down.y2,
-                 branchSeps[1].on, false, branchSeps[1].color)
+                 rightSep.on, false, rightSep.color, "sep-right")
       : "";
 
-    // Center down for 3-in-short mode
     let centerDown = "";
-    if (!tall && f.sep1CenterDown && seps[2]) {
+    if (shortThree && f.sep1CenterDown && centerSep) {
       centerDown = flowLine(f.sep1CenterDown.x1, f.sep1CenterDown.y1,
                             f.sep1CenterDown.x2, f.sep1CenterDown.y2,
-                            seps[2].on, false, seps[2].color);
+                            centerSep.on, false, centerSep.color, "sep-center");
     }
 
-    sepBelowLines = stem + bar + sep2Branch + sep3Branch + centerDown;
+    sepBelowLines = stem + barLeft + barRight + sep2Branch + sep3Branch + centerDown;
   }
 
   return `
@@ -1511,10 +1642,10 @@ function renderFlowLines(s, c, cfg, layout) {
       ${solarSection}
       ${flowLine(f.gridToInverter.x1, f.gridToInverter.y1,
                  f.gridToInverter.x2, f.gridToInverter.y2,
-                 s.gridImporting || s.gridExporting, s.gridExporting, c.cGrd)}
+                 s.gridImporting || s.gridExporting, s.gridExporting, c.cGrd, "grid")}
       ${flowLine(f.inverterToLoad.x1, f.inverterToLoad.y1,
                  f.inverterToLoad.x2, f.inverterToLoad.y2,
-                 s.loadOn, false, c.cLoad)}
+                 s.loadOn, false, c.cLoad, "load")}
       ${battLine}
       ${genLine}
       ${sep1Line}
@@ -1569,17 +1700,19 @@ function renderSeparatorNodes(s, layout) {
     const slot = slotKeys[i];
     const pos = layout.nodes[slot];
     if (!pos) return ""; // safety: layout didn't allocate a slot
-    const resolved = resolveAnimatedIcon(sep.icon);
+    const iconName = normalizeIconName(sep.icon);
+    const resolved = resolveAnimatedIcon(iconName);
     const iconHtml = resolved
       ? resolved(sep.color, sep.on)
-      : `<ha-icon icon="mdi:${esc(sep.icon)}" class="si" style="--sep-color:${esc(sep.color)};"></ha-icon>`;
+      : `<ha-icon icon="mdi:${esc(iconName)}" class="si" style="--sep-color:${esc(sep.color)};"></ha-icon>`;
     const valueColor = sep.on ? sep.color : COLORS.separator_off;
+    const valueText = !sep.powerKnown ? "—" : (sep.on ? fmtPower(sep.power) : "OFF");
     return `
       <div class="pfc-sep-node ${sep.on ? "on" : "off"}"
            style="left:${pos.left};top:${pos.top};--sep-color:${esc(sep.color)};">
         ${iconHtml}
         <span class="sn">${esc(sep.name.toUpperCase())}</span>
-        <span class="sv" style="color:${valueColor};">${sep.on ? fmtPower(sep.power) : "OFF"}</span>
+        <span class="sv" style="color:${valueColor};">${valueText}</span>
         ${sep.on && sep.today ? `<span class="ss">TODAY ${fmtEnergy(sep.today)}</span>` : ""}
       </div>
     `;
@@ -1638,7 +1771,7 @@ function renderCard(hass, cfg) {
   const c = computeColors(s, cfg);
   const layout = computeLayout(cfg);
   return `
-    <style>${renderCss(c.cInv, layout)}</style>
+    <style>${renderCss(layout)}</style>
     <div class="pfc">
       ${cfg.title ? `<div class="pfc-title">${esc(cfg.title.toUpperCase())}</div>` : ""}
       ${cfg.solar.enabled ? renderSolarArc(s.solarOn) : ""}
@@ -1650,12 +1783,175 @@ function renderCard(hass, cfg) {
         ${renderLoadNode(s, c, layout)}
         ${renderBatteryNode(s, c, cfg, layout)}
         ${renderSeparatorNodes(s, layout)}
-        ${renderInverterCenter(s)}
+        ${renderInverterCenter(s, c)}
       </div>
       ${renderThreePhaseDetail(s, cfg)}
       ${renderEnergyFooter(s, c, cfg)}
     </div>
   `;
+}
+
+// ============================================================================
+// DOM morph — update the card in place so CSS/SVG animations keep running
+// ============================================================================
+
+function layoutSignature(cfg) {
+  if (!cfg) return "";
+  return [
+    cfg.solar.enabled ? "1" : "0",
+    cfg.generator.enabled ? "1" : "0",
+    cfg.grid.three_phase.enabled ? "1" : "0",
+    String(cfg.load_separators.length),
+    cfg.title ? "t" : "",
+    cfg.solar.energy_today_entity || "",
+    cfg.load.energy_today_entity || "",
+    cfg.grid.energy_in_today_entity || "",
+    cfg.grid.energy_out_today_entity || "",
+    cfg.battery.energy_in_today_entity || "",
+    cfg.battery.energy_out_today_entity || "",
+    cfg.generator.energy_today_entity || "",
+  ].join("|");
+}
+
+function canPatchDom(el) {
+  try {
+    if (!el || typeof document === "undefined" || typeof document.createElement !== "function") {
+      return false;
+    }
+    const probe = document.createElement("div");
+    return !!(
+      probe &&
+      typeof probe.appendChild === "function" &&
+      probe.childNodes &&
+      typeof el.querySelector === "function"
+    );
+  } catch (_err) {
+    return false;
+  }
+}
+
+function attrMap(node) {
+  const out = {};
+  if (!node || !node.attributes) return out;
+  for (const a of Array.from(node.attributes)) out[a.name] = a.value;
+  return out;
+}
+
+function syncAttributes(oldEl, newEl) {
+  const next = attrMap(newEl);
+  const prev = attrMap(oldEl);
+  for (const name of Object.keys(prev)) {
+    if (!(name in next)) oldEl.removeAttribute(name);
+  }
+  for (const [name, value] of Object.entries(next)) {
+    if (prev[name] !== value) oldEl.setAttribute(name, value);
+  }
+}
+
+function nodeKey(node) {
+  if (!node || node.nodeType !== 1) return null;
+  if (node.getAttribute) {
+    return (
+      node.getAttribute("data-flow") ||
+      node.getAttribute("data-node") ||
+      (node.classList && node.classList.contains("pfc-flow") ? node.getAttribute("data-flow") : null)
+    );
+  }
+  return null;
+}
+
+/**
+ * Morph `oldParent`'s children toward `newParent`. Matching nodes are reused
+ * so CSS animations and SMIL <animate> clocks are not reset on every hass
+ * update. Falls back to replace when node types diverge.
+ */
+function morphChildren(oldParent, newParent) {
+  const oldKids = Array.from(oldParent.childNodes);
+  const newKids = Array.from(newParent.childNodes);
+  const used = new Set();
+
+  const takeMatch = (newNode, fromIdx) => {
+    const key = nodeKey(newNode);
+    if (key) {
+      for (let i = 0; i < oldKids.length; i++) {
+        if (used.has(i)) continue;
+        if (nodeKey(oldKids[i]) === key && oldKids[i].nodeName === newNode.nodeName) return i;
+      }
+    }
+    if (
+      fromIdx < oldKids.length &&
+      !used.has(fromIdx) &&
+      oldKids[fromIdx].nodeType === newNode.nodeType &&
+      oldKids[fromIdx].nodeName === newNode.nodeName
+    ) {
+      return fromIdx;
+    }
+    for (let i = 0; i < oldKids.length; i++) {
+      if (used.has(i)) continue;
+      if (oldKids[i].nodeType === newNode.nodeType && oldKids[i].nodeName === newNode.nodeName) {
+        return i;
+      }
+    }
+    return -1;
+  };
+
+  let cursor = 0;
+  for (let ni = 0; ni < newKids.length; ni++) {
+    const newNode = newKids[ni];
+    const matchIdx = takeMatch(newNode, cursor);
+    if (matchIdx === -1) {
+      const cloned = newNode.cloneNode(true);
+      const ref = oldParent.childNodes[cursor] || null;
+      oldParent.insertBefore(cloned, ref);
+      cursor++;
+      continue;
+    }
+    used.add(matchIdx);
+    const oldNode = oldKids[matchIdx];
+    if (oldParent.childNodes[cursor] !== oldNode) {
+      oldParent.insertBefore(oldNode, oldParent.childNodes[cursor] || null);
+    }
+    morphNode(oldNode, newNode);
+    cursor++;
+  }
+
+  while (oldParent.childNodes.length > newKids.length) {
+    const last = oldParent.lastChild || oldParent.childNodes[oldParent.childNodes.length - 1];
+    if (!last) break;
+    oldParent.removeChild(last);
+  }
+}
+
+function morphNode(oldNode, newNode) {
+  if (oldNode.nodeType !== newNode.nodeType || oldNode.nodeName !== newNode.nodeName) {
+    oldNode.parentNode.replaceChild(newNode.cloneNode(true), oldNode);
+    return;
+  }
+  if (oldNode.nodeType === 3 || oldNode.nodeType === 8) {
+    if (oldNode.nodeValue !== newNode.nodeValue) oldNode.nodeValue = newNode.nodeValue;
+    return;
+  }
+  if (oldNode.nodeType !== 1) return;
+
+  // Keep an existing animated flow line if its animation parameters are
+  // unchanged — rewriting the style attribute would restart the dash cycle.
+  if (
+    oldNode.classList &&
+    oldNode.classList.contains("pfc-flow-anim") &&
+    oldNode.getAttribute("style") === newNode.getAttribute("style") &&
+    oldNode.getAttribute("x1") === newNode.getAttribute("x1") &&
+    oldNode.getAttribute("y1") === newNode.getAttribute("y1") &&
+    oldNode.getAttribute("x2") === newNode.getAttribute("x2") &&
+    oldNode.getAttribute("y2") === newNode.getAttribute("y2")
+  ) {
+    if (oldNode.getAttribute("stroke") !== newNode.getAttribute("stroke")) {
+      oldNode.setAttribute("stroke", newNode.getAttribute("stroke"));
+    }
+    return;
+  }
+
+  syncAttributes(oldNode, newNode);
+  morphChildren(oldNode, newNode);
 }
 
 // ============================================================================
@@ -1670,6 +1966,8 @@ class PowerFlowCard extends HTMLElement {
     this._watched = new Set();
     this._lastStates = new Map(); // entityId -> stringified state for change detection
     this._renderQueued = false;
+    this._layoutSig = "";
+    this._hasRendered = false;
   }
 
   /**
@@ -1680,6 +1978,7 @@ class PowerFlowCard extends HTMLElement {
     this._cfg = normalizeConfig(config);
     this._watched = collectWatchedEntities(this._cfg);
     this._lastStates.clear();
+    this._hasRendered = false;
     this._render();
   }
 
@@ -1725,10 +2024,27 @@ class PowerFlowCard extends HTMLElement {
   _render() {
     if (!this._cfg) return;
     try {
-      this.innerHTML = renderCard(this._hass, this._cfg);
+      const html = renderCard(this._hass, this._cfg);
+      const sig = layoutSignature(this._cfg);
+      const canPatch =
+        this._hasRendered &&
+        this._layoutSig === sig &&
+        canPatchDom(this) &&
+        this.querySelector(".pfc");
+
+      if (!canPatch) {
+        this.innerHTML = html;
+      } else {
+        const holder = document.createElement("div");
+        holder.innerHTML = html;
+        morphChildren(this, holder);
+      }
+      this._layoutSig = sig;
+      this._hasRendered = true;
     } catch (err) {
       // Surface render errors visibly rather than silently breaking layout
       console.error("[power-flow-card] render error:", err);
+      this._hasRendered = false;
       this.innerHTML = `
         <div style="padding:14px;color:#ef4444;font-family:monospace;">
           power-flow-card error: ${esc(err?.message || String(err))}
@@ -1971,6 +2287,7 @@ class PowerFlowCardEditor extends HTMLElement {
           { name: "name", selector: { text: {} } },
           { name: "power_entity", selector: optionalEntity_("sensor") },
           { name: "energy_today_entity", selector: optionalEntity_("sensor") },
+          { name: "status_entity", selector: { entity: { domain: ["binary_sensor", "switch", "sensor"] } } },
           {
             name: "animated_icon",
             selector: {
@@ -2014,6 +2331,7 @@ class PowerFlowCardEditor extends HTMLElement {
       const flat = { enabled: !!tp.enabled };
       (tp.phases || []).forEach((p, i) => {
         const n = i + 1;
+        if (p?.label)          flat[`l${n}_label`]          = p.label;
         if (p?.power_entity)   flat[`l${n}_power_entity`]   = p.power_entity;
         if (p?.voltage_entity) flat[`l${n}_voltage_entity`] = p.voltage_entity;
         if (p?.current_entity) flat[`l${n}_current_entity`] = p.current_entity;
@@ -2025,14 +2343,15 @@ class PowerFlowCardEditor extends HTMLElement {
       // If the saved icon matches one of our animated set, surface it in the
       // animated_icon dropdown so the user sees their selection. Otherwise
       // leave animated_icon empty and let the MDI icon field show their value.
-      const iconLower = (s?.icon || "").toLowerCase().replace(/-/g, "_");
-      const isAnimated = !!ANIMATED_SEP_ICONS[iconLower];
+      const bareIcon = normalizeIconName(s?.icon);
+      const animatedKey = canonicalAnimatedIconKey(bareIcon);
       data[`separator_${i + 1}`] = {
         name: s?.name,
         power_entity: s?.power_entity,
         energy_today_entity: s?.energy_today_entity,
-        animated_icon: isAnimated ? iconLower : "",
-        icon: isAnimated ? "" : s?.icon,
+        status_entity: s?.status_entity,
+        animated_icon: animatedKey || "",
+        icon: animatedKey ? "" : iconForPicker(bareIcon),
         color: this._hexToRgb(s?.color),
         threshold_w: s?.threshold_w,
       };
@@ -2059,12 +2378,20 @@ class PowerFlowCardEditor extends HTMLElement {
 
     if (data.grid?.three_phase) {
       const tp = data.grid.three_phase;
+      const prevPhases = this._config?.grid?.three_phase?.phases || [];
       const phases = [1, 2, 3].map((n) => {
         const power = tp[`l${n}_power_entity`];
         const voltage = tp[`l${n}_voltage_entity`];
         const current = tp[`l${n}_current_entity`];
         if (!power && !voltage && !current) return null;
-        return { label: `L${n}`, power_entity: power, voltage_entity: voltage, current_entity: current };
+        const prevLabel = prevPhases[n - 1]?.label;
+        const formLabel = tp[`l${n}_label`];
+        return {
+          label: formLabel || prevLabel || `L${n}`,
+          power_entity: power,
+          voltage_entity: voltage,
+          current_entity: current,
+        };
       }).filter(Boolean);
       cfg.grid = {
         ...data.grid,
@@ -2082,18 +2409,21 @@ class PowerFlowCardEditor extends HTMLElement {
         const chosenIcon = (s.animated_icon && s.animated_icon !== "")
           ? s.animated_icon
           : s.icon;
-        seps.push({
+        const sep = {
           name: s.name || `Load ${n}`,
           power_entity: s.power_entity,
           energy_today_entity: s.energy_today_entity,
-          icon: chosenIcon,
+          icon: normalizeIconName(chosenIcon),
           color: Array.isArray(s.color) ? this._rgbToHex(s.color) : s.color,
           threshold_w: s.threshold_w,
-        });
+        };
+        if (s.status_entity) sep.status_entity = s.status_entity;
+        seps.push(sep);
       }
       delete cfg[`separator_${n}`];
     });
-    if (seps.length) cfg.load_separators = seps;
+    // Always write the array so clearing the last separator actually removes it.
+    cfg.load_separators = seps;
 
     // Colors section: convert RGB arrays back to hex strings for persistence.
     // Strip out any keys the user reset to undefined so we don't write empties.
@@ -2176,7 +2506,7 @@ class PowerFlowCardEditor extends HTMLElement {
       output_source_priority_entity: "Output source priority entity",
       charger_source_priority_entity: "Charger source priority entity",
       enabled: "Enabled",
-      status_entity: "Status entity",
+      status_entity: "Status / switch entity",
       fuel_level_entity: "Fuel level entity",
       threshold_w: "Power threshold (W)",
       name: "Display name",

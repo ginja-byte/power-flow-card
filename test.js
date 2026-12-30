@@ -10,15 +10,180 @@
 global.window = global.window || {};
 global.window.customCards = [];
 
-global.HTMLElement = class HTMLElement {
-  constructor() {
-    this._innerHTML = "";
+// Minimal DOM so the card's in-place morph can be exercised without jsdom.
+class FakeClassList {
+  constructor(el) { this._el = el; }
+  contains(name) {
+    return (` ${this._el.getAttribute("class") || ""} `).includes(` ${name} `);
   }
-  set innerHTML(v) { this._innerHTML = v; }
-  get innerHTML() { return this._innerHTML; }
-  querySelector() { return null; }
+}
+
+class FakeNode {
+  constructor(nodeType, nodeName) {
+    this.nodeType = nodeType;
+    this.nodeName = nodeName;
+    this.childNodes = [];
+    this.parentNode = null;
+    this.attributes = [];
+    this.nodeValue = "";
+    this.classList = new FakeClassList(this);
+  }
+  get children() { return this.childNodes.filter((n) => n.nodeType === 1); }
+  get lastChild() { return this.childNodes[this.childNodes.length - 1] || null; }
+  get firstChild() { return this.childNodes[0] || null; }
+  appendChild(child) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+  insertBefore(child, ref) {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    const idx = ref ? this.childNodes.indexOf(ref) : -1;
+    if (idx === -1) this.childNodes.push(child);
+    else this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+  removeChild(child) {
+    if (!child) return child;
+    const idx = this.childNodes.indexOf(child);
+    if (idx >= 0) this.childNodes.splice(idx, 1);
+    child.parentNode = null;
+    return child;
+  }
+  replaceChild(neu, old) {
+    const idx = this.childNodes.indexOf(old);
+    if (idx >= 0) {
+      if (neu.parentNode) neu.parentNode.removeChild(neu);
+      this.childNodes[idx] = neu;
+      neu.parentNode = this;
+      old.parentNode = null;
+    }
+    return old;
+  }
+  cloneNode(deep) {
+    if (this.nodeType === 3 || this.nodeType === 8) {
+      const t = new FakeNode(this.nodeType, this.nodeName);
+      t.nodeValue = this.nodeValue;
+      return t;
+    }
+    const Ctor = global.customElements.get(this.nodeName.toLowerCase()) || FakeElement;
+    const el = new Ctor();
+    el.nodeName = this.nodeName;
+    el.attributes = this.attributes.map((a) => ({ name: a.name, value: a.value }));
+    if (deep) {
+      for (const c of this.childNodes) el.appendChild(c.cloneNode(true));
+    }
+    return el;
+  }
+  getAttribute(name) {
+    const a = this.attributes.find((x) => x.name === name);
+    return a ? a.value : null;
+  }
+  setAttribute(name, value) {
+    const a = this.attributes.find((x) => x.name === name);
+    if (a) a.value = String(value);
+    else this.attributes.push({ name, value: String(value) });
+  }
+  removeAttribute(name) {
+    this.attributes = this.attributes.filter((a) => a.name !== name);
+  }
+  querySelector(sel) {
+    const all = this.querySelectorAll(sel);
+    return all[0] || null;
+  }
+  querySelectorAll(sel) {
+    const out = [];
+    const match = (el) => {
+      if (el.nodeType !== 1) return false;
+      if (sel.startsWith(".")) return el.classList.contains(sel.slice(1));
+      if (sel.startsWith("[") && sel.endsWith("]")) {
+        const body = sel.slice(1, -1);
+        const eq = body.indexOf("=");
+        if (eq === -1) return el.getAttribute(body) !== null;
+        const k = body.slice(0, eq);
+        const v = body.slice(eq + 1).replace(/^"|"$/g, "");
+        return el.getAttribute(k) === v;
+      }
+      return el.nodeName.toLowerCase() === sel.toLowerCase();
+    };
+    const walk = (n) => {
+      for (const c of n.childNodes) {
+        if (match(c)) out.push(c);
+        walk(c);
+      }
+    };
+    walk(this);
+    return out;
+  }
+  set innerHTML(html) {
+    this.childNodes = [];
+    parseHtmlInto(this, String(html ?? ""));
+  }
+  get innerHTML() {
+    return this.childNodes.map(serializeNode).join("");
+  }
   addEventListener() {}
   dispatchEvent() {}
+}
+
+class FakeElement extends FakeNode {
+  constructor(tag = "div") {
+    super(1, String(tag).toUpperCase());
+  }
+}
+
+function serializeNode(n) {
+  if (n.nodeType === 3) return n.nodeValue;
+  if (n.nodeType !== 1) return "";
+  const attrs = n.attributes.map((a) => ` ${a.name}="${a.value}"`).join("");
+  const tag = n.nodeName.toLowerCase();
+  return `<${tag}${attrs}>${n.childNodes.map(serializeNode).join("")}</${tag}>`;
+}
+
+function parseHtmlInto(root, html) {
+  const voidTags = new Set(["area","base","br","col","embed","hr","img","input","link","meta","param","source","track","wbr","line","circle","path","rect","ellipse","polyline","polygon","use","stop"]);
+  const stack = [root];
+  const re = /<!--[\s\S]*?-->|<\/?([a-zA-Z][\w:-]*)([^>]*)>|([^<]+)/g;
+  let m;
+  while ((m = re.exec(html))) {
+    if (m[0].startsWith("<!--")) continue;
+    if (m[3] !== undefined) {
+      const t = new FakeNode(3, "#text");
+      t.nodeValue = m[3];
+      stack[stack.length - 1].appendChild(t);
+      continue;
+    }
+    const tag = m[1];
+    const closing = m[0].startsWith("</");
+    if (closing) {
+      for (let i = stack.length - 1; i > 0; i--) {
+        if (stack[i].nodeName.toLowerCase() === tag.toLowerCase()) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+    const el = new FakeElement(tag);
+    const attrRe = /([^\s=]+)(?:\s*=\s*"([^"]*)")?/g;
+    let am;
+    const attrSrc = m[2] || "";
+    while ((am = attrRe.exec(attrSrc))) {
+      if (!am[1] || am[1] === "/") continue;
+      el.setAttribute(am[1], am[2] !== undefined ? am[2] : "");
+    }
+    stack[stack.length - 1].appendChild(el);
+    const selfClose = /\/\s*$/.test(attrSrc) || voidTags.has(tag.toLowerCase());
+    if (!selfClose) stack.push(el);
+  }
+}
+
+global.HTMLElement = class HTMLElement extends FakeElement {
+  constructor() {
+    super("div");
+  }
 };
 
 global.customElements = {
@@ -39,7 +204,7 @@ global.document = {
   createElement(tag) {
     const Ctor = global.customElements.get(tag);
     if (Ctor) return new Ctor();
-    return new global.HTMLElement();
+    return new FakeElement(tag);
   },
 };
 
@@ -65,6 +230,8 @@ module.exports = {
   collectWatchedEntities,
   resolveAnimatedIcon,
   ANIMATED_SEP_ICONS,
+  morphChildren,
+  layoutSignature,
 };
 `;
 
@@ -339,13 +506,17 @@ console.log("\n=== Scenario 7: missing optional entities — should not crash ==
     "sensor.grid": 100,
     "sensor.load": 800,
   });
-  // unknown/unavailable should resolve to 0 without throwing
+  // unknown/unavailable stay unknown for decisions; numeric fallback is finite
   const state = api.deriveState(hass, cfg);
-  assert("pv falls back to 0",      state.pv === 0);
-  assert("batt falls back to 0",    state.batt === 0);
+  assert("pv numeric fallback stays finite", state.pv === 0);
+  assert("pv marked unknown",                state.pvKnown === false);
+  assert("unknown pv is not producing",      !state.solarOn);
+  assert("batt numeric fallback stays finite", state.batt === 0);
+  assert("batt marked unknown",              state.battKnown === false);
   const html = api.renderCard(hass, cfg);
   assert("renders without throwing on unknown states", html.length > 0);
   notContains(html, "NaN", "no NaN values in output");
+  contains(html, ">—<", "unknown solar/battery values render as em dash");
 }
 
 console.log("\n=== Scenario 8: config normalization with invalid input ===");
@@ -712,6 +883,255 @@ console.log("\n=== Scenario 13: PowerFlowCard custom element lifecycle ===");
   ]);
   assert("stub config picks PV power",     stub.solar.power_entity === "sensor.solar_pv_power");
   assert("stub config picks battery power",stub.battery.power_entity === "sensor.battery_power");
+}
+
+console.log("\n=== Scenario 14: solar disabled + 3 separators — flow lines align with nodes ===");
+{
+  const cfg = api.normalizeConfig({
+    type: "custom:power-flow-card",
+    solar: { enabled: false },
+    battery: { power_entity: "sensor.batt", soc_entity: "sensor.soc", capacity_kwh: 10, min_soc_percent: 20 },
+    grid: { power_entity: "sensor.grid", voltage_entity: "sensor.grid_v" },
+    load: { power_entity: "sensor.load" },
+    inverter: {},
+    load_separators: [
+      { name: "Pool",   power_entity: "sensor.pool",   icon: "pool",   color: "#111111" },
+      { name: "Geyser", power_entity: "sensor.geyser", icon: "geyser", color: "#222222" },
+      { name: "EV",     power_entity: "sensor.ev",     icon: "ev",     color: "#333333" },
+    ],
+  });
+  const layout = api.computeLayout(cfg);
+  assert("left node at 72%",   layout.nodes.sep2.left === "72%");
+  assert("center node at 84%", layout.nodes.sep1.left === "84%");
+  assert("right node at 92%",  layout.nodes.sep3.left === "92%");
+  assert("left drop x matches 72% of 500",   layout.flow.sep2Down.x1 === 360);
+  assert("center drop x matches 84% of 500", layout.flow.sep1CenterDown.x1 === 420);
+  assert("right drop x matches 92% of 500",  layout.flow.sep3Down.x1 === 460);
+
+  const hass = makeHass({
+    "sensor.batt": 0, "sensor.soc": 50, "sensor.grid": 100, "sensor.grid_v": 230, "sensor.load": 800,
+    "sensor.pool": 700, "sensor.geyser": 2000, "sensor.ev": 3000,
+  });
+  const html = api.renderCard(hass, cfg);
+  // Each separator's colour must appear on the drop under its own node.
+  assert("pool flow drops at left node x",
+    /data-flow="sep-left"[\s\S]*?x1="360"[\s\S]*?stroke="#111111"/.test(html));
+  assert("geyser flow drops at center node x",
+    /data-flow="sep-center"[\s\S]*?x1="420"[\s\S]*?stroke="#222222"/.test(html));
+  assert("EV flow drops at right node x",
+    /data-flow="sep-right"[\s\S]*?x1="460"[\s\S]*?stroke="#333333"/.test(html));
+}
+
+console.log("\n=== Scenario 15: unavailable grid voltage is not an outage ===");
+{
+  const cfg = api.normalizeConfig({
+    type: "custom:power-flow-card",
+    solar: { power_entity: "sensor.pv" },
+    battery: { power_entity: "sensor.batt", soc_entity: "sensor.soc", capacity_kwh: 10, min_soc_percent: 20 },
+    grid: { power_entity: "sensor.grid", voltage_entity: "sensor.grid_v" },
+    load: { power_entity: "sensor.load" },
+    inverter: {},
+  });
+  for (const v of ["unavailable", "unknown"]) {
+    const hass = makeHass({
+      "sensor.pv": 0, "sensor.batt": 0, "sensor.soc": 50,
+      "sensor.grid": 400, "sensor.grid_v": v, "sensor.load": 400,
+    });
+    const state = api.deriveState(hass, cfg);
+    assert(`${v} voltage is not grid-off`, !state.gridOff);
+    assert(`${v} voltage is unknown`,      !state.gridVKnown);
+    const html = api.renderCard(hass, cfg);
+    notContains(html, "GRID OFF", `${v} voltage does not render GRID OFF`);
+    notContains(html, 'class="pfc-node grid-alert"', `${v} voltage does not pulse the outage alert`);
+  }
+  const realOutage = api.deriveState(makeHass({
+    "sensor.pv": 0, "sensor.batt": 0, "sensor.soc": 50,
+    "sensor.grid": 0, "sensor.grid_v": 0, "sensor.load": 400,
+  }), cfg);
+  assert("actual 0 V is still a grid outage", realOutage.gridOff);
+}
+
+console.log("\n=== Scenario 16: visual editor preserves phase labels and can remove last separator ===");
+{
+  const ed = new api.PowerFlowCardEditor();
+  const cfg = {
+    type: "custom:power-flow-card",
+    solar: { power_entity: "sensor.pv" },
+    battery: { power_entity: "sensor.batt", soc_entity: "sensor.soc" },
+    grid: {
+      power_entity: "sensor.grid",
+      three_phase: {
+        enabled: true,
+        phases: [
+          { label: "Phase A", power_entity: "sensor.l1_p", voltage_entity: "sensor.l1_v" },
+          { label: "Phase B", power_entity: "sensor.l2_p", voltage_entity: "sensor.l2_v" },
+          { label: "Phase C", power_entity: "sensor.l3_p", voltage_entity: "sensor.l3_v" },
+        ],
+      },
+    },
+    load: { power_entity: "sensor.load" },
+    load_separators: [
+      { name: "Pool", power_entity: "sensor.pool", icon: "pool", threshold_w: 5 },
+    ],
+  };
+  ed._config = cfg;
+  const form = ed._toFormData(cfg);
+  const round = ed._fromFormData(form);
+  assert("custom L1 label preserved", round.grid.three_phase.phases[0].label === "Phase A");
+  assert("custom L2 label preserved", round.grid.three_phase.phases[1].label === "Phase B");
+  assert("custom L3 label preserved", round.grid.three_phase.phases[2].label === "Phase C");
+
+  form.separator_1 = { ...(form.separator_1 || {}), power_entity: "" };
+  const cleared = ed._fromFormData(form);
+  assert("clearing the last separator removes it",
+    Array.isArray(cleared.load_separators) && cleared.load_separators.length === 0);
+}
+
+console.log("\n=== Scenario 17: icon picker mdi: prefix is not doubled ===");
+{
+  const cfg = api.normalizeConfig({
+    type: "custom:power-flow-card",
+    solar: { power_entity: "sensor.pv" },
+    battery: { power_entity: "sensor.batt", soc_entity: "sensor.soc", capacity_kwh: 10, min_soc_percent: 20 },
+    grid: { power_entity: "sensor.grid", voltage_entity: "sensor.grid_v" },
+    load: { power_entity: "sensor.load" },
+    inverter: {},
+    load_separators: [
+      { name: "Robot", power_entity: "sensor.robot", icon: "mdi:robot-vacuum", color: "#06b6d4" },
+    ],
+  });
+  const hass = makeHass({
+    "sensor.pv": 0, "sensor.batt": 0, "sensor.soc": 50,
+    "sensor.grid": 0, "sensor.grid_v": 230, "sensor.load": 200,
+    "sensor.robot": 80,
+  });
+  const html = api.renderCard(hass, cfg);
+  contains(html, 'icon="mdi:robot-vacuum"', "picker value renders a single mdi: prefix");
+  notContains(html, "mdi:mdi:", "does not double the mdi: prefix");
+  assert("mdi:pool still resolves to the animated pool icon", !!api.resolveAnimatedIcon("mdi:pool"));
+}
+
+console.log("\n=== Scenario 18: pool flow runs from the house to the pool ===");
+{
+  const cfg = api.normalizeConfig({
+    type: "custom:power-flow-card",
+    solar: { power_entity: "sensor.pv" },
+    battery: { power_entity: "sensor.batt", soc_entity: "sensor.soc", capacity_kwh: 10, min_soc_percent: 20 },
+    grid: { power_entity: "sensor.grid", voltage_entity: "sensor.grid_v" },
+    load: { power_entity: "sensor.load" },
+    inverter: {},
+    load_separators: [
+      { name: "Pool", power_entity: "sensor.pool", icon: "pool", color: "#06b6d4", threshold_w: 5 },
+    ],
+  });
+  const hass = makeHass({
+    "sensor.pv": 0, "sensor.batt": 0, "sensor.soc": 50,
+    "sensor.grid": 100, "sensor.grid_v": 230, "sensor.load": 800,
+    "sensor.pool": 720,
+  });
+  const html = api.renderCard(hass, cfg);
+  const poolGroup = html.split('data-flow="sep1"')[1] || "";
+  contains(poolGroup, 'x1="420" y1="210" x2="420" y2="100"', "pool path is drawn from load up to the pool node");
+  contains(poolGroup, "animation-direction:normal", "pool consumption animates house → pool");
+  notContains(poolGroup.split("</g>")[0], "animation-direction:reverse", "pool flow is not reversed");
+}
+
+console.log("\n=== Scenario 19: pool off / noise / unavailable / switch off does not flow ===");
+{
+  const cfg = api.normalizeConfig({
+    type: "custom:power-flow-card",
+    solar: { power_entity: "sensor.pv" },
+    battery: { power_entity: "sensor.batt", soc_entity: "sensor.soc", capacity_kwh: 10, min_soc_percent: 20 },
+    grid: { power_entity: "sensor.grid", voltage_entity: "sensor.grid_v" },
+    load: { power_entity: "sensor.load" },
+    inverter: {},
+    load_separators: [
+      { name: "Pool", power_entity: "sensor.pool", icon: "pool", color: "#06b6d4",
+        threshold_w: 5, status_entity: "switch.pool" },
+    ],
+  });
+  const base = {
+    "sensor.pv": 0, "sensor.batt": 0, "sensor.soc": 50,
+    "sensor.grid": 100, "sensor.grid_v": 230, "sensor.load": 800,
+    "switch.pool": "on",
+  };
+  const cases = [
+    ["zero", 0, "on"],
+    ["standby noise", 3, "on"],
+    ["at threshold", 5, "on"],
+    ["unavailable", "unavailable", "on"],
+    ["unknown", "unknown", "on"],
+    ["switch off", 800, "off"],
+    ["switch unavailable", 800, "unavailable"],
+  ];
+  for (const [label, power, sw] of cases) {
+    const hass = makeHass({ ...base, "sensor.pool": power, "switch.pool": sw });
+    const state = api.deriveState(hass, cfg);
+    assert(`pool ${label} is off`, !state.separators[0].on);
+    const html = api.renderCard(hass, cfg);
+    const poolGroup = (html.split('data-flow="sep1"')[1] || "").split("</g>")[0];
+    notContains(poolGroup, "pfc-flow-anim", `pool ${label} has no flow animation`);
+  }
+  const consumingNeg = api.deriveState(makeHass({ ...base, "sensor.pool": -720 }), cfg);
+  assert("negative pool power still counts as consumption", consumingNeg.separators[0].on);
+
+  // Neighbour on, pool off: pool branch must stay idle
+  const cfg2 = api.normalizeConfig({
+    type: "custom:power-flow-card",
+    solar: { enabled: false },
+    battery: { power_entity: "sensor.batt", soc_entity: "sensor.soc", capacity_kwh: 10, min_soc_percent: 20 },
+    grid: { power_entity: "sensor.grid", voltage_entity: "sensor.grid_v" },
+    load: { power_entity: "sensor.load" },
+    inverter: {},
+    load_separators: [
+      { name: "Pool", power_entity: "sensor.pool", icon: "pool", color: "#111111", threshold_w: 5 },
+      { name: "Geyser", power_entity: "sensor.geyser", icon: "geyser", color: "#222222", threshold_w: 50 },
+    ],
+  });
+  const html2 = api.renderCard(makeHass({
+    "sensor.batt": 0, "sensor.soc": 50, "sensor.grid": 100, "sensor.grid_v": 230, "sensor.load": 800,
+    "sensor.pool": 0, "sensor.geyser": 2000,
+  }), cfg2);
+  const leftDrop = (html2.split('data-flow="sep-left"')[1] || "").split("</g>")[0];
+  const leftBar = (html2.split('data-flow="sep-bar-left"')[1] || "").split("</g>")[0];
+  notContains(leftDrop, "pfc-flow-anim", "pool drop stays idle when pool is off");
+  notContains(leftBar, "pfc-flow-anim", "crossbar toward pool stays idle when pool is off");
+}
+
+console.log("\n=== Scenario 20: hass updates morph in place so animation nodes survive ===");
+{
+  const card = new api.PowerFlowCard();
+  card.setConfig({
+    type: "custom:power-flow-card",
+    solar: { power_entity: "sensor.pv" },
+    battery: { power_entity: "sensor.batt", soc_entity: "sensor.soc", capacity_kwh: 10, min_soc_percent: 20 },
+    grid: { power_entity: "sensor.grid", voltage_entity: "sensor.grid_v" },
+    load: { power_entity: "sensor.load" },
+    inverter: {},
+    load_separators: [
+      { name: "Pool", power_entity: "sensor.pool", icon: "pool", color: "#06b6d4", threshold_w: 5 },
+    ],
+  });
+  const hass1 = makeHass({
+    "sensor.pv": 2000, "sensor.batt": 0, "sensor.soc": 70,
+    "sensor.grid": 100, "sensor.grid_v": 230, "sensor.load": 1400,
+    "sensor.pool": 720,
+  });
+  card.hass = hass1;
+  card._render();
+  const anim = card.querySelector(".pfc-flow-anim");
+  assert("first render creates an animated flow line", !!anim);
+  if (anim) anim._keepAlive = "alive";
+  const hass2 = makeHass({
+    "sensor.pv": 2100, "sensor.batt": 0, "sensor.soc": 70,
+    "sensor.grid": 120, "sensor.grid_v": 230, "sensor.load": 1500,
+    "sensor.pool": 730,
+  });
+  card.hass = hass2;
+  card._render();
+  const animAfter = card.querySelector(".pfc-flow-anim");
+  assert("animated flow line is reused across hass updates", animAfter && animAfter._keepAlive === "alive");
+  contains(card.innerHTML, "2.10 kW", "updated solar value is shown after in-place render");
 }
 
 console.log("\n=== Done ===");
