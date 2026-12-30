@@ -201,9 +201,10 @@ Up to three "downstream" loads that you want to see broken out from the total ho
 load_separators:
   - name: Pool
     power_entity: sensor.pool_pump_power
+    status_entity: switch.pool_pump   # optional — if off, the separator stays idle
     icon: pool                 # animated; see icon set below
     color: "#06b6d4"
-    threshold_w: 5
+    threshold_w: 5             # deadband: |power| must exceed this to count as on
   - name: Geyser
     power_entity: sensor.geyser_power
     icon: geyser
@@ -224,6 +225,8 @@ load_separators:
 - **3 separators** → first at top-right; second and third below the load with a **tee/branch** pattern — a single stem from the load splits left/right to flank the load column.
 
 When solar is disabled, the top-right slot doesn't exist, so all separators move below the load and the card grows vertically to fit them.
+
+Flow lines run from the house/load toward each separator while that separator is consuming. A separator is on only when its power reading is known and `|power|` is above `threshold_w` (default 5 W). Zero, standby noise at or below the threshold, `unknown`/`unavailable`, and an optional `status_entity` that is not on all keep the separator idle — no flow animation.
 
 **Animated icons (built-in for v0.3.0):**
 
@@ -356,11 +359,12 @@ The card extracts shorthand from values like `Solar/Battery/Utility (SBU)` → s
 | Key | Type | Required | Default | Description |
 |---|---|---|---|---|
 | `name` | string | no | `Load N` | Display name shown above the icon |
-| `power_entity` | string | yes | — | Power in W |
+| `power_entity` | string | yes | — | Power in W. Positive or negative consumption both count; `|power|` is compared with `threshold_w`. |
 | `energy_today_entity` | string | no | — | kWh today (shown below value when separator is on) |
-| `icon` | string | no | — | Built-in animated icon name (e.g. `pool`, `geyser`, `ev`) OR an mdi icon name (no `mdi:` prefix) as fallback. See [Load separators](#load-separators) for the full set. |
+| `status_entity` | string | no | — | Optional switch / binary_sensor. If set, the separator is on only while this entity is on **and** power is above the threshold. |
+| `icon` | string | no | — | Built-in animated icon name (e.g. `pool`, `geyser`, `ev`) OR an mdi icon name as fallback. A leading `mdi:` prefix is accepted. See [Load separators](#load-separators) for the full set. |
 | `color` | string | no | cyan / purple / pink | Hex color `#RRGGBB` — applies to icon and flow line |
-| `threshold_w` | number | no | `5` | Power above this = on (animated). Below = off (dimmed icon, OFF label) |
+| `threshold_w` | number | no | `5` | Deadband in watts. `|power|` above this = on (animated). At or below = off (dimmed icon, OFF label). Unknown/unavailable power is treated as off. |
 
 ## Sign conventions cheat sheet
 
@@ -383,16 +387,24 @@ The card hasn't finished loading from your browser cache. Hard-refresh: Cmd+Shif
 **Card shows red error banner**
 The config is invalid. The error text tells you what's wrong — usually a missing required entity. Open the visual editor and fill in the highlighted field.
 
-**Sensors show as 0 W / 0 %**
-The entity ID is wrong, or the entity is in `unknown` / `unavailable` state. The card treats both as 0 to avoid breaking. Double-check entity IDs in **Developer Tools → States**.
+**Sensors show as —**
+The entity ID is wrong, or the entity is in `unknown` / `unavailable` state. Unknown readings are shown as an em dash and are not treated as zero. In particular, a missing grid voltage does **not** raise a grid-off alert. Double-check entity IDs in **Developer Tools → States**.
 
 **Animation flickers or is choppy**
-Caused by other dashboard cards triggering frequent re-renders. The card re-renders only when its own watched entities change — if you see thrashing, check that you don't have other custom cards on the dashboard that force the whole view to re-render.
+The card updates its DOM in place when watched entities change, so flow animations keep running. If you still see thrashing, check that you don't have other custom cards on the dashboard that force the whole view to re-render.
 
 **Inverter mode shows "—"**
 You haven't configured the inverter section, or the configured entity is unavailable. Both fields are optional — the box just shows a dash when unset.
 
 ## Changelog
+
+### v0.3.1
+- Fixed load-separator flow lines missing their nodes when solar is disabled and three separators are configured.
+- Unknown / unavailable sensors are no longer treated as zero. A missing grid voltage no longer triggers a false grid-off alert; unknown values render as —.
+- Visual editor keeps custom three-phase labels and can remove the last load separator.
+- Icon-picker values that already include `mdi:` no longer get a second prefix.
+- Hass updates patch the card in place so flow animations are not restarted on every state change.
+- Pool / separator flow now animates from the house toward the separator while it is consuming. Idle, noisy, unavailable, or switched-off separators no longer keep a flow animation. Optional `status_entity` and the existing `threshold_w` deadband control this.
 
 ### v0.3.0
 - **Load separators are now positioned nodes** instead of a chip row at the bottom. The first separator sits at top-right alongside solar (when solar is enabled); the second and third sit below the load with a tee/branch animated flow line connecting them. Layout adapts to count (1, 2, or 3 separators).
